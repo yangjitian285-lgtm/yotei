@@ -1,6 +1,6 @@
 // オフラインでも開けるようにするための Service Worker
 // アプリを更新したら VERSION の数字を上げてください
-const VERSION = 'yotei-v6';
+const VERSION = 'yotei-v7';
 const SHELL = [
   './', './index.html', './style.css', './app.js', './backend-local.js', './backend-firebase.js',
   './firebase-config.js', './manifest.webmanifest', './icons/icon-192.png', './icons/apple-touch-icon.png',
@@ -38,6 +38,21 @@ self.addEventListener('fetch', (e) => {
     }).catch(() => caches.match(req).then((hit) => hit || caches.match('./index.html'))));
   }
   // それ以外(Firestore の通信など)は触らない
+});
+
+// 通知サーバー(server/worker.js)から届いたプッシュ通知を表示する
+// iPhone は「届いたら必ず表示する」決まりなので、中身が読めなくても何か表示する
+self.addEventListener('push', (e) => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch { d = { body: e.data ? e.data.text() : '' }; }
+  const tasks = [self.registration.showNotification(d.title || 'よてい', {
+    body: d.body || '', tag: d.tag || undefined, icon: 'icons/icon-192.png',
+  })];
+  // アイコンの数字バッジ(まだ見ていない相手の更新の数)
+  if (typeof d.badge === 'number' && self.navigator.setAppBadge) {
+    tasks.push((d.badge > 0 ? self.navigator.setAppBadge(d.badge) : self.navigator.clearAppBadge()).catch(() => {}));
+  }
+  e.waitUntil(Promise.all(tasks));
 });
 
 // 通知をタップしたらアプリを開く

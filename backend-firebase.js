@@ -118,6 +118,21 @@ export function watchActivity(cid, cb) {
 }
 export const addActivity = (cid, a) => F.setDoc(F.doc(db, 'couples', cid, 'activity', a.id), clean(a));
 
+// ---------- プッシュ通知 ----------
+// 通知サーバーが準備できていれば、公開鍵が config/push に置かれている
+export async function getPushConfig() {
+  try {
+    const s = await F.getDoc(F.doc(db, 'config', 'push'));
+    return s.exists() ? s.data() : null;
+  } catch (e) { warn(e); return null; }
+}
+export function watchPushPrefs(uid, cb) {
+  return F.onSnapshot(F.doc(db, 'push', uid), (s) => cb(s.exists() ? s.data() : null), (e) => { warn(e); cb(null); });
+}
+export const savePushPrefs = (uid, data) => F.setDoc(F.doc(db, 'push', uid), clean(data), { merge: true });
+export const savePushSub = (uid, id, sub) => F.setDoc(F.doc(db, 'push', uid, 'subs', id), clean(sub));
+export const deletePushSub = (uid, id) => F.deleteDoc(F.doc(db, 'push', uid, 'subs', id));
+
 export function newId() {
   return F.doc(F.collection(db, '_')).id;
 }

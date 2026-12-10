@@ -124,6 +124,13 @@ export const watchTemplates = (uid, cb) => watch(() => Object.values(coll('templ
 export async function saveTemplate(uid, t) { coll('templates', uid)[t.id] = clone(t); emit(); }
 export async function deleteTemplate(uid, id) { delete coll('templates', uid)[id]; emit(); }
 
+// プッシュ通知はサーバーがないので届かない(設定画面の見た目だけ試せる)
+export async function getPushConfig() { return null; }
+export const watchPushPrefs = (uid, cb) => watch(() => db.push?.[uid] || null, cb);
+export async function savePushPrefs(uid, data) { (db.push ??= {})[uid] = { ...(db.push[uid] || {}), ...clone(data) }; emit(); }
+export async function savePushSub() {}
+export async function deletePushSub() {}
+
 // ---- デモ専用 ----
 export function resetDemo() { db = seed(); emit(); }
 export function simulatePartner() {

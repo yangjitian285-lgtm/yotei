@@ -1,0 +1,9 @@
+# 通知サーバー用の秘密鍵(サービスアカウントの JSON)は絶対に上げない
+*.json
+!package.json
+
+# その他
+.claude/
+node_modules/
+Thumbs.db
+desktop.ini

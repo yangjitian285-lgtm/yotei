@@ -76,6 +76,8 @@ const S = {
   tab: 'home', month: (() => { const d = new Date(); d.setDate(1); return ymd(d); })(),
   sel: todayStr(), filter: 'all',
   invite: null, sessionSeen: null, loadedAt: Date.now(), notified: new Set(),
+  // プッシュ通知: pushKey は undefined=確認中 / null=サーバー未準備 / 文字列=公開鍵
+  pushPrefs: null, pushPrefsLoaded: null, pushKey: undefined, pushSub: null,
 };
 let subs = [], coupleSubs = [], coupleId = null;
 const clearSubs = (arr) => { arr.forEach((u) => { try { u(); } catch {} }); arr.length = 0; };
@@ -91,8 +93,12 @@ function prof(uid) {
 
 B.onAuth((user) => {
   clearSubs(subs); clearSubs(coupleSubs); coupleId = null;
-  Object.assign(S, { user, profile: null, couple: null, shared: [], priv: [], annivs: [], myAnnivs: [], activity: [], templates: [], ready: { profile: false, couple: false }, sessionSeen: null });
+  Object.assign(S, { user, profile: null, couple: null, shared: [], priv: [], annivs: [], myAnnivs: [], activity: [], templates: [], ready: { profile: false, couple: false }, sessionSeen: null, pushPrefs: null, pushKey: undefined, pushSub: null });
   if (!user || !user.verified) return render(true);
+  let prefsLoaded;
+  S.pushPrefsLoaded = new Promise((res) => (prefsLoaded = res));
+  subs.push(B.watchPushPrefs(user.uid, (p) => { S.pushPrefs = p; prefsLoaded(); render(); }));
+  loadPush();
   subs.push(B.watchProfile(user.uid, (p) => {
     S.profile = p; S.ready.profile = true;
     if (S.sessionSeen === null && p) S.sessionSeen = p.lastSeenAt || 0;
@@ -143,6 +149,87 @@ function markSeen() {
   if (!unseenCount()) return;
   clearTimeout(seenTimer);
   seenTimer = setTimeout(() => B.saveProfile(me(), { lastSeenAt: Date.now() }).catch(() => {}), 1500);
+}
+
+// ================= プッシュ通知(アプリを閉じていても届く) =================
+// 送るのは通知サーバー(server/worker.js)。アプリは「この端末に送ってね」という登録と設定を Firestore に置くだけ
+const PUSH_SAVED = 'yotei-push-saved';
+const TZ = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Tokyo'; } catch { return 'Asia/Tokyo'; } })();
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext;
+const curPrefs = () => ({ morning: true, morningTime: '07:00', remind: true, remindMin: 15, partner: true, ...(S.pushPrefs || {}) });
+
+function b64uToBytes(s) {
+  const b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4));
+  return Uint8Array.from(b, (c) => c.charCodeAt(0));
+}
+async function subIdOf(endpoint) {
+  const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint));
+  return [...new Uint8Array(h)].map((x) => x.toString(16).padStart(2, '0')).join('').slice(0, 40);
+}
+// 通知サーバーの鍵が作り直されていたら、登録をやり直す必要がある
+function sameKey(sub, key) {
+  const a = sub.options?.applicationServerKey;
+  if (!a) return true;
+  const x = new Uint8Array(a), y = b64uToBytes(key);
+  return x.length === y.length && x.every((v, i) => v === y[i]);
+}
+function updatePushPrefs(patch = {}) {
+  const p = { ...curPrefs(), ...patch };
+  const out = {
+    morning: !!p.morning, morningTime: /^\d{2}:\d{2}$/.test(p.morningTime) ? p.morningTime : '07:00',
+    remind: !!p.remind, remindMin: Math.max(0, Math.min(1440, Math.round(Number(p.remindMin) || 0))),
+    partner: !!p.partner, tz: TZ.slice(0, 64), updatedAt: Date.now(),
+  };
+  if (patch.testAt) out.testAt = patch.testAt;
+  return B.savePushPrefs(me(), out);
+}
+async function storeSub(sub) {
+  const uid = me();
+  const j = sub.toJSON();
+  await S.pushPrefsLoaded;
+  if (!S.pushPrefs) await updatePushPrefs(); // はじめての登録なら初期設定も作る
+  await B.savePushSub(uid, await subIdOf(j.endpoint), { endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth, createdAt: Date.now() });
+  lsSet(PUSH_SAVED, `${uid}|${j.endpoint}`);
+}
+async function loadPush() {
+  const uid = me();
+  const cfg = await B.getPushConfig().catch(() => null);
+  if (me() !== uid) return;
+  S.pushKey = cfg?.vapidPublicKey || null;
+  render();
+  if (!pushSupported() || Notification.permission !== 'granted') return;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (sub && S.pushKey && !sameKey(sub, S.pushKey)) { await sub.unsubscribe().catch(() => {}); sub = null; lsSet(PUSH_SAVED, null); }
+    if (me() !== uid) return;
+    S.pushSub = sub;
+    // 端末の登録がサーバー側から消えていても、開いたときに登録し直す
+    if (sub && S.pushKey && lsGet(PUSH_SAVED) !== `${uid}|${sub.endpoint}`) await storeSub(sub);
+  } catch (e) { console.warn('[yotei] push', e); }
+  render();
+}
+async function enablePush() {
+  if (!S.pushKey) return;
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') { toast('通知が許可されませんでした'); return render(); }
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && !sameKey(sub, S.pushKey)) { await sub.unsubscribe().catch(() => {}); sub = null; }
+  sub ||= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(S.pushKey) });
+  await storeSub(sub);
+  S.pushSub = sub;
+  toast('この端末で通知を受け取ります');
+  render();
+}
+async function disablePush() {
+  const sub = S.pushSub;
+  if (sub) {
+    try { await B.deletePushSub(me(), await subIdOf(sub.endpoint)); } catch {}
+    await sub.unsubscribe().catch(() => {});
+  }
+  S.pushSub = null;
+  lsSet(PUSH_SAVED, null);
 }
 
 // ================= 予定データ =================
@@ -591,7 +678,6 @@ function annivView() {
 }
 function settingsView() {
   const a = prof(me());
-  const perm = 'Notification' in window ? Notification.permission : 'unsupported';
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   const b = paired() ? prof(partner()) : null;
   return `
@@ -619,11 +705,7 @@ function settingsView() {
     : `<p class="small">恋人や家族など1人とカレンダーを共有できます。</p><button class="btn" id="startShare">共有を設定する</button>`}
   </div>
 
-  ${b ? `<h3 class="sec">通知</h3>
-  <div class="card form">
-    ${perm === 'granted' ? '<p class="small">通知はオンです</p>' : perm === 'unsupported' ? '<p class="muted small">この環境は通知に未対応です。iPhoneはホーム画面に追加したアプリから設定できます。</p>' : '<button class="btn" id="askNotif">通知をオンにする</button>'}
-    <p class="muted small">相手が共有の予定を変更すると、ホームの「最近の更新」とアイコンのバッジでお知らせします。アプリを閉じている間のプッシュ通知はありません(無料構成のため)。</p>
-  </div>` : ''}
+  ${pushSection()}
 
   ${standalone ? '' : `<h3 class="sec">ホーム画面に追加(iPhone)</h3>
   <div class="card form small"><ol><li>Safariでこのページを開く</li><li>共有ボタン(□↑)をタップ</li><li>「ホーム画面に追加」を選ぶ</li></ol></div>`}
@@ -638,7 +720,38 @@ function settingsView() {
     ${b ? `<button class="btn danger" id="unpair">共有をやめる</button>
       <p class="muted small">共有をやめると、共有の予定・記念日・履歴はサーバーから削除されます(非公開の予定は残ります)。</p>` : ''}
   </div>
-  <p class="muted small center-text">よてい v1.1 ・ データはメール確認済みの本人と共有相手しか読めないよう保護されています</p>`;
+  <p class="muted small center-text">よてい v1.2 ・ データはメール確認済みの本人と共有相手しか読めないよう保護されています</p>`;
+}
+function pushSection() {
+  const p = curPrefs();
+  let status;
+  if (useDemo) status = '<p class="muted small">デモモードでは実際の通知は届きません(設定の見た目だけ試せます)。</p>';
+  else if (!pushSupported()) status = '<p class="muted small">この画面ではプッシュ通知を使えません。iPhoneは「ホーム画面に追加」したアプリから設定できます(iOS 16.4以降)。</p>';
+  else if (S.pushKey === undefined) status = '<p class="muted small">確認中…</p>';
+  else if (!S.pushKey) status = '<p class="muted small">通知サーバーがまだ準備されていません。README の「プッシュ通知」の手順で準備すると使えるようになります。</p>';
+  else if (Notification.permission === 'denied') status = '<p class="small">通知がブロックされています。iPhoneの「設定」→「通知」→「よてい」で許可してから、もう一度開いてください。</p>';
+  else if (!S.pushSub) status = '<button class="btn primary" id="pushOn">この端末で通知を受け取る</button>';
+  else status = '<p class="small"><b>この端末で通知を受け取っています</b></p>';
+  const times = [];
+  for (let h = 5; h <= 11; h++) times.push(`${pad(h)}:00`, `${pad(h)}:30`);
+  if (!times.includes(p.morningTime)) times.push(p.morningTime);
+  times.sort();
+  const mins = [[0, '開始時刻'], [5, '5分前'], [10, '10分前'], [15, '15分前'], [30, '30分前'], [60, '1時間前'], [120, '2時間前']];
+  if (!mins.some(([v]) => v === p.remindMin)) mins.push([p.remindMin, `${p.remindMin}分前`]);
+  const showPrefs = useDemo || S.pushSub || S.pushPrefs;
+  return `
+  <h3 class="sec">通知</h3>
+  <div class="card form">
+    ${status}
+    ${showPrefs ? `
+    <div class="pref"><label class="check"><input type="checkbox" data-pref="morning" ${p.morning ? 'checked' : ''}> 朝に今日の予定を知らせる</label>
+      <select data-pref="morningTime" aria-label="朝の通知の時刻">${times.map((t) => `<option ${t === p.morningTime ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+    <div class="pref"><label class="check"><input type="checkbox" data-pref="remind" ${p.remind ? 'checked' : ''}> 予定の前に知らせる</label>
+      <select data-pref="remindMin" aria-label="いつ知らせるか">${mins.map(([v, l]) => `<option value="${v}" ${v === p.remindMin ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+    ${paired() ? `<label class="check"><input type="checkbox" data-pref="partner" ${p.partner ? 'checked' : ''}> ${esc(prof(partner()).name)}さんが共有の予定を変えたら知らせる</label>` : ''}
+    <p class="muted small">「予定の前」は自分${paired() ? 'とふたり' : ''}の予定のうち、時間を入れた予定が対象です。予定がない日は朝の通知も届きません。</p>` : ''}
+    ${S.pushSub && !useDemo ? '<button class="btn" id="pushTest">テスト通知を送る</button><button class="btn" id="pushOff">この端末の通知をオフにする</button>' : ''}
+  </div>`;
 }
 
 // ---------- イベント割り当て ----------
@@ -694,11 +807,29 @@ function bind(scr) {
       if (!t || !confirm(`よく使う予定「${t.title}」を削除しますか?\n(入れた予定は消えません)`)) return;
       try { await B.deleteTemplate(me(), t.id); toast('削除しました'); } catch (er) { toast(authError(er)); }
     }));
-    $('#askNotif') && ($('#askNotif').onclick = async () => {
-      try { await Notification.requestPermission(); } catch {}
+    $('#pushOn') && ($('#pushOn').onclick = async (ev) => {
+      ev.currentTarget.disabled = true;
+      try { await enablePush(); } catch (er) { toast('通知を設定できませんでした: ' + authError(er)); render(); }
+    });
+    $('#pushOff') && ($('#pushOff').onclick = async () => {
+      await disablePush();
+      toast('この端末の通知をオフにしました');
       render();
     });
-    $('#logout') && ($('#logout').onclick = () => { if (confirm('ログアウトしますか?')) B.signOut(); });
+    $('#pushTest') && ($('#pushTest').onclick = async () => {
+      try { await updatePushPrefs({ testAt: Date.now() }); toast('テスト通知を頼みました。5分以内に届きます'); }
+      catch (er) { toast(authError(er)); }
+    });
+    $$('[data-pref]').forEach((el) => (el.onchange = async () => {
+      const k = el.dataset.pref;
+      const v = el.type === 'checkbox' ? el.checked : k === 'remindMin' ? Number(el.value) : el.value;
+      try { await updatePushPrefs({ [k]: v }); } catch (er) { toast(authError(er)); render(); }
+    }));
+    $('#logout') && ($('#logout').onclick = async () => {
+      if (!confirm('ログアウトしますか?')) return;
+      await disablePush(); // ログアウトした端末に前のアカウントの通知が届かないように
+      B.signOut();
+    });
     $('#unpair') && ($('#unpair').onclick = async () => {
       if (!confirm('共有をやめますか?\n共有の予定・記念日・履歴はすべて削除され、元に戻せません。')) return;
       S.solo = true; lsSet(SOLO_FLAG, '1');

@@ -10,6 +10,7 @@ rules_version = '2';
 //   ・ペアは「本人が発行した期限付き招待コード」がないと作れない
 //   ・ペアのメンバーは後から書き換え不可(第三者の割り込み防止)
 //   ・すべての書き込みで項目名・型・文字数をチェック
+//   ・通知サーバー専用のデータ(_server/)はどこにもルールを書かないので、アプリからは読み書きできない
 // ============================================================
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -64,6 +65,44 @@ service cloud.firestore {
           && data().keys().hasOnly(['id', 'title', 'date', 'yearly'])
           && data().id == aid && str(data().title, 50) && isDate(data().date) && data().yearly is bool;
       }
+
+      // よく使う予定(テンプレート)。本人だけが読み書きできる
+      match /templates/{tid} {
+        allow read, delete: if signedIn() && me() == uid;
+        allow create, update: if signedIn() && me() == uid
+          && data().keys().hasOnly(['id', 'title', 'allDay', 'startTime', 'endTime', 'place', 'ownerKind', 'visibility'])
+          && data().id == tid && str(data().title, 100) && str(data().place, 100)
+          && data().allDay is bool && isTime(data().startTime) && isTime(data().endTime)
+          && data().ownerKind in ['me', 'both', 'partner']
+          && data().visibility in ['shared', 'busy', 'private'];
+      }
+    }
+
+    // ---- プッシュ通知の設定と、通知を受け取る端末の登録(本人だけ) ----
+    //  通知サーバー(server/worker.js)は管理者の鍵で読むので、ここで他人に開ける必要はない
+    match /push/{uid} {
+      allow read, delete: if signedIn() && me() == uid;
+      allow create, update: if signedIn() && me() == uid
+        && data().keys().hasOnly(['morning', 'morningTime', 'remind', 'remindMin', 'partner', 'tz', 'testAt', 'updatedAt'])
+        && data().morning is bool && isTime(data().morningTime) && data().morningTime != ''
+        && data().remind is bool && data().remindMin is int && data().remindMin >= 0 && data().remindMin <= 1440
+        && data().partner is bool && str(data().tz, 64)
+        && (!('testAt' in data()) || data().testAt is number)
+        && data().updatedAt is number;
+
+      match /subs/{sid} {
+        allow read, delete: if signedIn() && me() == uid;
+        allow create, update: if signedIn() && me() == uid && sid.matches('^[0-9a-f]{40}$')
+          && data().keys().hasOnly(['endpoint', 'p256dh', 'auth', 'createdAt'])
+          && str(data().endpoint, 1000) && data().endpoint.matches('^https://[^/]+/.+$')
+          && str(data().p256dh, 200) && str(data().auth, 100) && data().createdAt is number;
+      }
+    }
+
+    // ---- 通知サーバーが置く公開鍵(公開してよい値)。書き込めるのはサーバーだけ ----
+    match /config/{doc} {
+      allow get: if signedIn();
+      allow list, write: if false;
     }
 
     // ---- 招待コード(8文字・30分で失効・1回使い切り) ----
