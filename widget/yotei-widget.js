@@ -14,6 +14,9 @@
 // firebase-config.js と同じ値(公開されても問題ない種類の値です)
 const FIREBASE_API_KEY = 'AIzaSyB-n28eEuRntdLELDsyX4vzWzEnbX8T3T0';
 const FIREBASE_PROJECT_ID = 'yotei-13f54';
+// ウィジェットをタップしたときに開く よてい のアドレス(GitHub Pages の公開URL)
+// iPhone の仕組み上、ホーム画面のアプリではなく Safari で開きます
+const APP_URL = 'https://yangjitian285-lgtm.github.io/yotei/';
 
 const KC_TOKEN = 'yotei.refreshToken';
 const KC_UID = 'yotei.uid';
@@ -39,7 +42,7 @@ async function appMenu() {
   }
   const a = new Alert();
   a.title = 'よてい ウィジェット';
-  a.message = 'ログイン済みです。ホーム画面を長押し →「+」→「Scriptable」でウィジェットを追加し、Script にこのスクリプトを選んでください。';
+  a.message = 'ログイン済みです。ホーム画面を長押し →「+」→「Scriptable」でウィジェットを追加し、Script にこのスクリプトを選んでください。\n\nウィジェットをタップすると Safari で よてい が開きます(はじめの1回だけ Safari でもログインが必要です)。';
   a.addAction('プレビュー(小)');
   a.addAction('プレビュー(中)');
   a.addAction('プレビュー(大)');
@@ -211,6 +214,8 @@ const parseYmd = (s) => { const [y, m, d] = s.split('-').map(Number); return new
 const addDays = (s, n) => { const d = parseYmd(s); d.setDate(d.getDate() + n); return ymd(d); };
 const fmtDate = (s) => { const d = parseYmd(s); return `${d.getMonth() + 1}/${d.getDate()}(${WD[d.getDay()]})`; };
 const isColor = (c) => /^#[0-9a-fA-F]{6}$/.test(c || '');
+// タップ先: 日付つきはその日のカレンダー、なしはホーム(app.js の openLink が読む)
+const link = (day) => `${APP_URL}#${day ? `day=${day}` : 'home'}`;
 
 function colorOf(d, owner) {
   if (owner === 'both') return BOTH;
@@ -261,6 +266,7 @@ async function buildWidget(family) {
   }
   const todayItems = itemsOn(d, today, now);
   w.refreshAfterDate = nextRefresh(d, today, now);
+  w.url = link(); // 下で日付ごとのタップ先を決めた部分以外はホームを開く
 
   if (family === 'accessoryInline') {
     const next = todayItems.find((x) => !x.past);
@@ -308,6 +314,7 @@ async function buildWidget(family) {
       const col = cols.addStack();
       col.layoutVertically();
       col.size = new Size(140, 0); // 2列の幅をそろえる(高さは自動)
+      col.url = link(day);
       header(col, `${label} ${fmtDate(day)}`, day === today ? d : null, day !== today);
       col.addSpacer(6);
       rows(col, itemsOn(d, day, now), 4, { size: 12 });
@@ -321,16 +328,16 @@ async function buildWidget(family) {
     w.addSpacer(4);
     header(w, '今日の予定', d);
     w.addSpacer(4);
-    rows(w, todayItems, 5, { size: 13 });
+    rows(w, todayItems, 5, { size: 13, urlOf: () => link(today) });
     w.addSpacer(10);
     header(w, 'これから1週間', null, true);
     w.addSpacer(4);
     const up = [];
     for (let i = 1; i <= 7; i++) {
       const day = addDays(today, i);
-      for (const x of itemsOn(d, day, now)) if (x.e ? x.e.startDate === day : true) up.push({ ...x, date: fmtDate(day) });
+      for (const x of itemsOn(d, day, now)) if (x.e ? x.e.startDate === day : true) up.push({ ...x, day, date: fmtDate(day) });
     }
-    rows(w, up, 5, { size: 13, showDate: true });
+    rows(w, up, 5, { size: 13, showDate: true, urlOf: (x) => link(x.day) });
     w.addSpacer();
   }
   return w;
@@ -352,7 +359,7 @@ function header(parent, text, d, muted = false) {
   }
 }
 
-function rows(parent, items, max, { size = 13, showDate = false } = {}) {
+function rows(parent, items, max, { size = 13, showDate = false, urlOf = null } = {}) {
   if (!items.length) {
     const t = parent.addText('予定はありません');
     t.font = Font.systemFont(size);
@@ -366,6 +373,7 @@ function rows(parent, items, max, { size = 13, showDate = false } = {}) {
     r.layoutHorizontally();
     r.centerAlignContent();
     r.spacing = 5;
+    if (urlOf) r.url = urlOf(x); // 行ごとのタップ先(中・大のウィジェットだけ効く)
     const bar = r.addStack();
     bar.size = new Size(3, size + 3);
     bar.cornerRadius = 1.5;

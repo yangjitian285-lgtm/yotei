@@ -79,6 +79,18 @@ const S = {
   // プッシュ通知: pushKey は undefined=確認中 / null=サーバー未準備 / 文字列=公開鍵
   pushPrefs: null, pushPrefsLoaded: null, pushKey: undefined, pushSub: null,
 };
+// ウィジェットをタップして開いたとき: …/yotei/#day=2026-12-10 はその日のカレンダー、#home はホーム
+function openLink() {
+  const h = location.hash;
+  if (h !== '#home' && !h.startsWith('#day=')) return false;
+  history.replaceState(null, '', location.pathname + location.search); // 再読み込みで戻らないようにアドレスから消す
+  if (h === '#home') return Object.assign(S, { tab: 'home' }), true;
+  const day = h.slice(5);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || ymd(parseYmd(day)) !== day) return false; // 2月31日などは無視
+  Object.assign(S, { tab: 'cal', sel: day, month: day.slice(0, 8) + '01' });
+  return true;
+}
+openLink();
 let subs = [], coupleSubs = [], coupleId = null;
 const clearSubs = (arr) => { arr.forEach((u) => { try { u(); } catch {} }); arr.length = 0; };
 
@@ -1085,4 +1097,6 @@ function openProfileModal() {
 
 // 画面に戻ってきたとき(日付が変わった等)に描き直す
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') render(); });
+// Safari ですでに開いているタブにウィジェットから飛んできたとき
+window.addEventListener('hashchange', () => { if (openLink()) { window.scrollTo(0, 0); render(); } });
 render(true);
